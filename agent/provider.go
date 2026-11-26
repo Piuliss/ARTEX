@@ -383,6 +383,12 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Gateways that authenticate with the Bearer scheme (rather than x-api-key)
+	// need the Authorization header on every model request. Wrapping the
+	// transport here keeps the dependency untouched.
+	if bearer := bearerTokenFromEnv(); bearer != "" {
+		client.Transport = bearerAuthTransport{base: client.Transport, token: bearer}
+	}
 	wireFormat := c.Format
 	baseURL := c.BaseURL
 	apiKey := c.APIKey
@@ -586,6 +592,50 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 // MaxUserAgentLen bounds a custom User-Agent value. Generous for real UA strings
 // while keeping a pathological value out of every outbound request.
 const MaxUserAgentLen = 256
+
+// bearerAuthTransport adds an "Authorization: Bearer <token>" header to every
+// outbound model request.
+//
+// Why it exists: the Anthropic-format provider in the Norma dependency
+// authenticates with the "x-api-key" header only. Some gateways (MiniMax's
+// agent-backend endpoint, for one) authenticate with the Bearer scheme instead
+// and reject "x-api-key" with HTTP 401 {"token is required"}. Running such a
+// gateway behind a local header-rewriting proxy works, but it adds a moving
+// part to the deployment; setting the bearer token here keeps the provider
+// talking to the gateway directly.
+//
+// The token is read from ARTEX_LLM_BEARER_TOKEN, or from the file named by
+// ARTEX_LLM_BEARER_TOKEN_FILE (the file form keeps the secret out of the
+// container's environment and out of `docker inspect`). A gateway that needs
+// both schemes is fine: the x-api-key header is still sent by the provider.
+type bearerAuthTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (t bearerAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := req.Clone(req.Context())
+	r.Header.Set("Authorization", "Bearer "+t.token)
+	return t.base.RoundTrip(r)
+}
+
+// bearerTokenFromEnv resolves the bearer token for the LLM endpoint. An empty
+// result means "not configured": the provider then behaves exactly as before.
+func bearerTokenFromEnv() string {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_LLM_BEARER_TOKEN")); v != "" {
+		return v
+	}
+	path := strings.TrimSpace(os.Getenv("ARTEX_LLM_BEARER_TOKEN_FILE"))
+	if path == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		log.Printf("[llm] bearer token file %s: %v", path, err)
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
 
 // ValidateUserAgent trims a custom User-Agent and returns the cleaned value. An
 // empty/blank input is valid and means "no override" (keep the default UA). A
