@@ -66,3 +66,6 @@ posture-runs/
 
 # benchmark runner output (one dir per run)
 benchmark-results/
+
+# MiniMax integration: the bearer token is a local secret, never committed
+integrations/minimax/minimax-token
